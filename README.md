@@ -28,9 +28,10 @@ For every part it recovers the parameters (with their real expressions), the 2D 
 
 * **Parameters** — every user and model parameter, in dependency order. An expression is kept only when it re-evaluates to the decoded value; otherwise the exact value is used (and the report says why).
 * **Sketches** — points, lines, circles, arcs, ellipses on their exact planes; coincident, horizontal/vertical, parallel, perpendicular, collinear, tangent, equal, symmetric and fixed constraints; distance, horizontal/vertical, radius, diameter, angle dimensions driven by the parameters. A constraint or dimension is only sent when the stored geometry already satisfies it, so sketches keep Inventor's exact shape.
-* **Features** — Extrude (new/join/cut/intersect, symmetric, two-sided, taper, through-all), Revolve, Mirror, constant-radius Fillet and Chamfer. Fillet/chamfer edges are found by building the part up to that feature and classifying each edge midpoint against the exact final solid.
+* **Features** — Extrude (new/join/cut/intersect, symmetric, two-sided, taper, through-all, To Next), Revolve, Mirror, Hole on sketch points (drilled, countersink, counterbore, spot face; through all, distance, to a plane or face), constant-radius Fillet and Chamfer. Fillet/chamfer edges are found by building the part up to that feature and classifying each edge midpoint against the exact final solid. To Next, which SolidCraft does not have, becomes To Object on the face the extrusion would reach.
+* **Profiles** — Inventor stores a profile as outer loops minus hole loops; where SolidCraft sees that area as several regions (curves touching or crossing it) each region is picked by a point inside it, matched against SolidCraft's own regions (`sketch.inspect`). Construction curves never bound a profile; projected (reference) curves do when a feature's profile uses them.
 
-Anything else (Hole, patterns, Shell, Sweep, Loft, derived/reference bodies, …) currently keeps the exact solid + parameters + sketches. Imported bodies that arrive as open shells are closed with SolidCraft's `body.repair` where the gaps allow.
+Anything else (Thread, patterns, Shell, Sweep, Loft, Coil, Combine, sheet metal, derived/reference bodies, …) is not rebuilt yet. What such a part gets is your choice (`--fallback`, or the setup screen): `solid` keeps the exact solid + parameters + sketches, so the shape is always right; `partial` rebuilds the feature tree up to the first feature it cannot rebuild and names that feature and the rest in the report, so everything stays editable. Imported bodies that arrive as open shells are closed with SolidCraft's `body.repair` where the gaps allow.
 
 ### Speed
 
@@ -45,6 +46,8 @@ Parts that cannot be rebuilt natively are written in a single SolidCraft run (pa
 | `sewn-solid+sketches` | Surfaces sewn into a solid with FreeCAD's kernel |
 | `mesh+sketches` / `project-STL+sketches` | No closed solid in the file (surface model, or geometry not stored) |
 | `parameters+sketches only` | Parameter sheets and other parts with no geometry |
+| `partial-native` | (`--fallback partial`) Native features up to the first one that could not be rebuilt; `stopped_at` / `not_rebuilt` in the report |
+| `native (differs from exact solid)` | (`--fallback partial`) Every feature rebuilt, but the result does not match Inventor's solid |
 
 ## Requirements
 
@@ -62,8 +65,11 @@ Programs are found automatically; override with `FREECADCMD`, `SOLIDCRAFT_CLI` a
 ## Usage
 
 ```powershell
-# everything, with the retro progress window
-pythonw progress_gui.py --run --project "C:\path\to\Inventor project" --work C:\temp\inv-work --export "C:\path\to\SolidCraft Export"
+# setup screen (folders, and what a part gets when its feature tree cannot be fully rebuilt), then the progress window
+pythonw progress_gui.py
+
+# or everything from the command line, with the retro progress window
+pythonw progress_gui.py --run --project "C:\path\to\Inventor project" --work C:\temp\inv-work --export "C:\path\to\SolidCraft Export" --fallback partial
 
 # or stage by stage
 python batch_decode.py   "C:\path\to\Inventor project" C:\temp\inv-work

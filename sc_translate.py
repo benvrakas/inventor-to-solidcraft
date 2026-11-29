@@ -23,7 +23,7 @@ SC_CLI = solidcraft_cli()
 CM = 10.0  # Inventor internal length unit is cm
 UNIT_MM = {'mm': 1.0, 'cm': 10.0, 'm': 1000.0, 'in': 25.4, 'inch': 25.4, 'ft': 304.8, 'um': 0.001}
 UNIT_DEG = {'°': 1.0, 'deg': 1.0, 'rad': 180.0 / math.pi, 'grad': 0.9}
-NATIVE_FEATURES = {'Extrude', 'Revolve', 'Fillet', 'Chamfer', 'Mirror'}
+NATIVE_FEATURES = {'Extrude', 'Revolve', 'Fillet', 'Chamfer', 'Mirror', 'Hole'}
 IGNORED_FEATURES = {'Reference'}   # base bodies; only matter when nothing else exists
 
 
@@ -133,6 +133,10 @@ class Part:
         self.step = os.path.join(out_dir, 'part.step')
         self.notes = []
         self.cmds = []
+        # sketch curves some feature's profile uses (by associative id): projected / reference
+        # geometry among them bounds regions, the rest of it is only a reference
+        self.profile_ais = {n['props']['entityAI'] for n in self.N.values()
+                            if isinstance(n.get('props'), dict) and n['props'].get('entityAI') is not None}
 
     def node(self, r):
         return self.N.get(r) if r is not None else None
@@ -228,6 +232,11 @@ class Part:
             hops += 1
         return None
 
+    def is_construction(self, e):
+        f2 = e['props'].get('flags2') if isinstance(e['props'].get('flags2'), int) else 0
+        return bool(e.get('construction')) or bool(f2 & 0x04080000) or \
+            (bool(f2 & 0x40) and self.ai_of(e) not in self.profile_ais)
+
     def sketch(self, sk):
         """emit one Sketch2D; returns {'name', 'ai': {associativeID: sc curve id}, 'normal'}."""
         p = sk['props']
@@ -261,7 +270,12 @@ class Part:
                                       'params': {'point': [mm(pos[0]), mm(pos[1])], 'id': sid, 'connect': False}})
         for e in ents:                                   # then curves
             t, ep = e['type'], e['props']
-            cons = bool(e.get('construction'))
+            # Inventor keeps the curve's mode in flags2 (InventorLoader's isConstructionMode):
+            # 0x80000 / 0x04000000 construction, which never bounds a profile; 0x40 reference
+            # (projected) geometry, which bounds one in Inventor: it stays a real curve when a
+            # feature's profile uses it, and is construction otherwise (a projected axis
+            # crossing a profile must not split it here)
+            cons = self.is_construction(e)
             if t == 'Line2D':
                 # points = [start, end, points lying on the line (midpoints...)]
                 pts = [ref(x) for x in (ep.get('points') or [])[:2]]
@@ -330,7 +344,9 @@ class Part:
                 a, b = [sc_id.get(ref(x)) for x in (ep.get('points') or [])[:2]]
                 geo[sid] = ('L', a, b)
             elif e['type'] in ('Circle2D',):
-                geo[sid] = ('C', sc_id.get(ref(ep.get('center'))), mm(ep.get('r')))
+                # arcs also keep their start / end point ids (an arc runs counter-clockwise)
+                ends = [sc_id.get(ref(x)) for x in (ep.get('points') or [])[:2]]
+                geo[sid] = ('C', sc_id.get(ref(ep.get('center'))), mm(ep.get('r')), *(ends if sid.startswith('a') else []))
             elif e['type'] == 'Ellipse2D':
                 geo[sid] = ('E',)
         self.geo = geo
@@ -346,7 +362,10 @@ class Part:
         if skipped:
             self.notes.append(f'sketch {name}: {skipped} constraint(s)/dimension(s) left out (do not match the stored geometry)')
         self.cmds.append({'command': 'sketch.finish', 'params': {}})
-        return {'name': name, 'ai': ai_map, 'normal': normal, 'sc_id': sc_id}
+        construction = {sc_id[e['index']] for e in ents if e['index'] in sc_id and e['type'] != 'Point2D'
+                        and self.is_construction(e)}
+        return {'name': name, 'ai': ai_map, 'normal': normal, 'sc_id': sc_id, 'geo': dict(geo),
+                'origin': origin, 'x_dir': xd, 'y_dir': yd, 'construction': construction}
 
     # ---- geometric consistency: only keep what Inventor's stored geometry already satisfies
     def _pt(self, i):
@@ -374,6 +393,37 @@ class Part:
             return self.values[v]
         q, _, _ = parse_quantity(v.replace(' ', '') if isinstance(v, str) else v)
         return q
+
+    @staticmethod
+    def angle_text_at(la, lb, value, tol=1e-3):
+        """a text position inside the sector between lines la and lb whose angle is `value`
+        (degrees), on its bisector; None when the stored lines make neither value nor 180-value."""
+        (x1, y1), (x2, y2) = la
+        (x3, y3), (x4, y4) = lb
+        d1, d2 = (x2 - x1, y2 - y1), (x4 - x3, y4 - y3)
+        den = d1[0] * d2[1] - d1[1] * d2[0]
+        if abs(den) < 1e-12:
+            return None                                   # parallel: no angle
+        t = ((x3 - x1) * d2[1] - (y3 - y1) * d2[0]) / den
+        X = (x1 + t * d1[0], y1 + t * d1[1])              # where the lines meet
+
+        def ray(a, b):
+            """unit vector from X towards the line's far end (its body lies that way)"""
+            fa, fb = math.hypot(a[0] - X[0], a[1] - X[1]), math.hypot(b[0] - X[0], b[1] - X[1])
+            q = a if fa >= fb else b
+            L = math.hypot(q[0] - X[0], q[1] - X[1]) or 1.0
+            return ((q[0] - X[0]) / L, (q[1] - X[1]) / L)
+        u, w = ray(*la), ray(*lb)
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, u[0] * w[0] + u[1] * w[1]))))
+        if abs(ang - value) < tol:
+            s = (u[0] + w[0], u[1] + w[1])
+        elif abs(180 - ang - value) < tol:
+            s = (u[0] - w[0], u[1] - w[1])               # the sector next to it
+        else:
+            return None
+        n = math.hypot(*s) or 1.0
+        r = 0.4 * max(math.hypot(*d1), math.hypot(*d2), 1.0)
+        return [round(X[0] + r * s[0] / n, 6), round(X[1] + r * s[1] / n, 6)]
 
     def consistent(self, cmd, tol=1e-3):
         c, p = cmd['command'], cmd['params']
@@ -469,9 +519,13 @@ class Part:
                 la, lb = self._line(ents[0]), self._line(ents[1])
                 if not la or not lb:
                     return False
-                u, w = direc(la), direc(lb)
-                ang = math.degrees(math.acos(max(-1.0, min(1.0, u[0] * w[0] + u[1] * w[1]))))
-                return any(abs(x - v) < 1e-3 for x in (ang, 180 - ang))
+                at = self.angle_text_at(la, lb, v)
+                if at is None:
+                    return False
+                # Inventor's own text position does not reliably pick the sector SolidCraft
+                # reads from text_at; place it in the sector whose stored angle is the value
+                p['text_at'] = at
+                return True
             if typ in ('distance', 'horizontal', 'vertical'):
                 # a circle in an Inventor distance means its centre
                 ents = [self._circle(x)[2] if self._circle(x) else x for x in ents]
@@ -557,11 +611,8 @@ class Part:
             elif t == 'Dimension_Angle2Line2D':
                 a, b = g('line1'), g('line2')
                 if a and b:
-                    prm = dict(base, entities=[a, b], type='angle')
-                    pos = vec(p.get('pos'))
-                    if pos:
-                        prm['text_at'] = [mm(pos[0]), mm(pos[1])]
-                    return {'command': 'sketch.dimension', 'params': prm}
+                    # text_at (which picks the angle's sector) is set by consistent() from the geometry
+                    return {'command': 'sketch.dimension', 'params': dict(base, entities=[a, b], type='angle')}
         return None
 
     # ...................................................................... features
@@ -578,13 +629,12 @@ class Part:
         outer = self.node(ref(patch['props'].get('profile')))
         if outer is None:
             return None
-        profs = []
+        outers, holes = [], []
         for lp in outer['props'].get('parts') or []:
             loop = self.node(ref(lp))
-            # loop flags: bit 8 = outer boundary, 16 = hole (24 = outer boundary that has holes);
-            # holes are implied by SolidCraft ("islands inside are its holes")
+            # loop flags: bit 8 = outer boundary, 16 = hole (24 = outer boundary that has holes)
             op = loop['props'].get('operation') if loop else None
-            if not isinstance(op, int) or not (op & 8):
+            if not isinstance(op, int) or not (op & 24):
                 continue
             curves = []
             for er in loop['props'].get('edges') or []:
@@ -595,8 +645,34 @@ class Part:
                 if cid not in curves:
                     curves.append(cid)
             if curves:
-                profs.append({'curves': curves})
-        return profs or None
+                (outers if op & 8 else holes).append(curves)
+        if not outers:
+            return None
+        # one region per outer loop and no holes: name it by its curves (SolidCraft takes a loop's
+        # islands as its holes). Otherwise Inventor's profile is a union of regions SolidCraft
+        # sees separately (curves touching or crossing it): pick each of them by a point inside.
+        drawn = {cid for cid, g in (sk.get('geo') or {}).items()
+                 if g[0] in ('L', 'C', 'E') and cid not in (sk.get('construction') or set())}
+        if not holes and drawn <= {c for o in outers for c in o}:
+            return [{'curves': c} for c in outers]      # nothing else drawn: one region per loop
+        scp = sk.get('sc_profiles')
+        if scp:
+            # every Inventor loop is exactly one of SolidCraft's regions (same curves, same holes)
+            hole_sets = sorted(frozenset(h) for h in holes)
+            exact = []
+            for o in outers:
+                m = [p for p in scp if set(p.get('curves') or []) == set(o)]
+                if len(m) != 1:
+                    break
+                exact.append(m[0])
+            if len(exact) == len(outers) and sorted(frozenset(h) for p in exact for h in p.get('holes') or []) == hole_sets:
+                return [{'curves': c} for c in outers]
+        groups = region_points(sk, outers, holes)
+        if groups is not None:
+            groups = merge_regions(groups, sk.get('sc_profiles'))
+        if groups is not None and len(groups) != len(outers):
+            return [{'point': g['point']} for g in groups]
+        return [{'curves': c} for c in outers]
 
     def extrude(self, f, sketches):
         sk = sketches.get((f.get('participants') or [None])[0])
@@ -608,11 +684,20 @@ class Part:
         if not profs:
             return None, 'profile not resolved'
         dirn = vec((self.prop(f, 2) or {}).get('props', {}).get('dir'))
+        # property 3: the extrusion goes against the stored direction (InventorLoader's 'Reversed')
+        if dirn and (self.prop(f, 3) or {}).get('props', {}).get('value') is True:
+            dirn = [-x for x in dirn]
         extent = (self.prop(f, 6) or {}).get('props', {}).get('value')
         midplane = (self.prop(f, 7) or {}).get('props', {}).get('value')
         prm = {'sketch': sk['name'], 'profiles': profs, 'operation': opname, 'name': f.get('name')}
+        if 'point' in profs[0]:
+            prm['exact_regions'] = True                  # each pick is exactly its region
         if extent == 5:
             prm['through_all'] = True
+        elif extent == 4:
+            # To Next: SolidCraft has no such extent; translate() finds the next face on the body
+            # built so far and extrudes To Object there (which then follows that face)
+            prm['_to_next'] = {'dir': dirn or sk['normal'], 'sketch': sk, 'profiles': profs}
         elif extent in (0, 1, 2):
             d1 = self.param_expr(ref((f['props'].get('properties') or [None] * 5)[4]))
             if not d1:
@@ -711,6 +796,59 @@ class Part:
             prm['combine'] = True
         return {'command': 'solid.mirror', 'params': prm}, None
 
+    HOLE_TYPES = {0: 'drilled', 1: 'countersink', 2: 'counterbore', 3: 'counterbore'}   # 3 = spot face
+
+    def hole(self, f, sketches):
+        """Hole on sketch points -> solid.hole {sketch, points}. Inventor's properties:
+        0 HoleType, 1 diameter, 2 depth, 3 head cut diameter, 4 head cut depth, 5 head cut angle,
+        6 drill point angle, 7 HoleCenterPoints, 9 ExtentType (1 distance, 5 all, 7 to),
+        0x0D to-plane, 0x0E to-face, 0x10 direction."""
+        typ = (self.prop(f, 0) or {}).get('props', {}).get('value')
+        centers = self.prop(f, 7)
+        if typ not in self.HOLE_TYPES:
+            return None, f'hole type {typ} not supported'
+        if centers is None:
+            return None, 'hole placed without sketch points (linear / concentric placement)'
+        pts = [ref(x) for x in centers['props'].get('points') or []]
+        sk = next((s for s in sketches.values() if pts and all(f'P{p}' == s['sc_id'].get(p) for p in pts)), None)
+        if sk is None:
+            return None, 'hole centre points not found in one sketch'
+        expr = lambda i: self.param_expr((self.prop(f, i) or {}).get('index'))
+        val = lambda i: parse_quantity((self.prop(f, i) or {}).get('value'))[0]
+        prm = {'sketch': sk['name'], 'points': [f'P{p}' for p in pts], 'diameter': expr(1), 'name': f.get('name')}
+        if not prm['diameter']:
+            return None, 'hole without diameter'
+        kind = self.HOLE_TYPES[typ]
+        extent = (self.prop(f, 9) or {}).get('props', {}).get('value')
+        blind = extent != 5
+        if kind == 'drilled':
+            tip = val(6)
+            prm['type'] = 'drilled' if blind and tip else 'simple'
+            if blind and tip:
+                prm['tip_angle'] = expr(6)
+        elif kind == 'countersink':
+            prm.update(type='countersink', cs_diameter=expr(3), cs_angle=expr(5))
+        else:
+            prm.update(type='counterbore', cb_diameter=expr(3), cb_depth=expr(4))
+        # Inventor stores the hole's axis pointing out of the material (property 0x10); property
+        # 0x11 reverses it. translate() turns the drilling direction into SolidCraft's flip.
+        axis = vec((self.prop(f, 0x10) or {}).get('props', {}).get('dir')) or sk['normal']
+        rev = (self.prop(f, 0x11) or {}).get('props', {}).get('value') is True
+        prm['_dir'] = axis if rev else [-x for x in axis]
+        if extent == 1:
+            prm['depth'] = expr(2)
+        elif extent == 7:
+            plane = self.prop(f, 0x0D)
+            if plane is not None and vec(plane['props'].get('normal')):
+                prm['_to_plane'] = {'center': [mm(x) for x in vec(plane['props'].get('center'))],
+                                    'normal': vec(plane['props'].get('normal'))}
+            else:
+                prm['_to_face'] = True           # depth measured on the exact solid
+        elif extent != 5:
+            return None, f'hole extent {extent} not supported'
+        prm['_sketch'] = sk
+        return {'command': 'solid.hole', 'params': prm}, None
+
     def revolve(self, f, sketches):
         sk = sketches.get((f.get('participants') or [None])[0])
         op = (self.prop(f, 0) or {}).get('props', {}).get('value')
@@ -726,6 +864,8 @@ class Part:
             return None, 'axis has no position'
         prm = {'sketch': sk['name'], 'profiles': profs, 'operation': opname, 'name': f.get('name'),
                'axis': {'origin': [mm(x) for x in pos], 'dir': d}}
+        if 'point' in profs[0]:
+            prm['exact_regions'] = True
         extent = (self.prop(f, 3) or {}).get('props', {}).get('value')
         if extent == 1:
             a1 = self.prop(f, 4)
@@ -814,6 +954,221 @@ def query(design, cmds):
             except Exception:
                 return []
     return out if isinstance(out, list) else []
+
+
+def curve_segments(geo, cid, n=48):
+    """a sketch curve (from Part.sketch's geo) as straight segments in sketch mm: lines as they
+    are, arcs counter-clockwise from start to end and circles whole, n pieces each.
+    None when the curve's geometry is not known (ellipses, splines)."""
+    g = geo.get(cid)
+    pt = lambda i: geo[i][1] if i in geo and geo[i][0] == 'P' else None
+    if not g:
+        return None
+    if g[0] == 'L':
+        a, b = pt(g[1]), pt(g[2])
+        return [(a, b)] if a and b else None
+    if g[0] == 'C':
+        c, r = pt(g[1]), g[2]
+        if not c or r is None:
+            return None
+        if len(g) >= 5 and pt(g[3]) and pt(g[4]):
+            s, e = pt(g[3]), pt(g[4])
+            a0, a1 = math.atan2(s[1] - c[1], s[0] - c[0]), math.atan2(e[1] - c[1], e[0] - c[0])
+            if a1 <= a0:
+                a1 += 2 * math.pi
+        else:
+            a0, a1 = 0.0, 2 * math.pi
+        arc = [(c[0] + r * math.cos(a0 + (a1 - a0) * k / n), c[1] + r * math.sin(a0 + (a1 - a0) * k / n))
+               for k in range(n + 1)]
+        return list(zip(arc, arc[1:]))
+    return None
+
+
+def _inside(segs, q):
+    """even-odd point-in-loop test against a loop's segments"""
+    cross = False
+    for (x1, y1), (x2, y2) in segs:
+        if (y1 > q[1]) != (y2 > q[1]) and q[0] < x1 + (q[1] - y1) * (x2 - x1) / (y2 - y1):
+            cross = not cross
+    return cross
+
+
+def _cross(p, q, a, b):
+    """do segments pq and ab cross (touching counts)?"""
+    o = lambda u, v, w: (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])
+    d1, d2, d3, d4 = o(a, b, p), o(a, b, q), o(p, q, a), o(p, q, b)
+    return (d1 * d2 <= 0) and (d3 * d4 <= 0) and not (d1 == d2 == 0)
+
+
+def region_points(sk, outers, holes, grid=140):
+    """Inventor's profile (outer loops minus hole loops, as lists of curve ids) as the regions
+    SolidCraft will see, which every drawn curve of the sketch bounds: a grid over the profile is
+    split where a drawn curve passes between neighbours, and each connected group gives one
+    point, the one deepest inside it. None when a curve's geometry is unknown."""
+    geo = sk.get('geo') or {}
+    cons = sk.get('construction') or set()
+    loop_segs = []
+    for ids in outers + holes:
+        segs = []
+        for cid in ids:
+            s = curve_segments(geo, cid)
+            if s is None:
+                return None
+            segs += s
+        loop_segs.append(segs)
+    out_segs, hole_segs = loop_segs[:len(outers)], loop_segs[len(outers):]
+    drawn = []                                           # (segment, curve id)
+    for cid, g in geo.items():
+        if g[0] in ('L', 'C') and cid not in cons:
+            s = curve_segments(geo, cid)
+            if s:
+                drawn += [(seg, cid) for seg in s]
+    xs = [p[0] for s in out_segs for seg in s for p in seg]
+    ys = [p[1] for s in out_segs for seg in s for p in seg]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    span = max(x1 - x0, y1 - y0) or 1.0
+    step = span / grid
+    nx, ny = int((x1 - x0) / step) + 2, int((y1 - y0) / step) + 2
+    # bucket the drawn segments by grid cell so each neighbour test looks at a few of them
+    buckets = {}
+    for seg, cid in drawn:
+        (ax, ay), (bx, by) = seg
+        for i in range(int((min(ax, bx) - x0) / step) - 1, int((max(ax, bx) - x0) / step) + 2):
+            for j in range(int((min(ay, by) - y0) / step) - 1, int((max(ay, by) - y0) / step) + 2):
+                buckets.setdefault((i, j), []).append((seg, cid))
+    P = lambda i, j: (x0 + (i + 0.5) * step, y0 + (j + 0.5) * step)
+    members = {}
+    for i in range(nx):
+        for j in range(ny):
+            q = P(i, j)
+            if any(_inside(s, q) for s in out_segs) and not any(_inside(s, q) for s in hole_segs):
+                members[(i, j)] = True
+    parent = {k: k for k in members}
+
+    def find(k):
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+    cut, bounds = set(), {}                              # bounds: member -> curves met next to it
+    for (i, j) in members:
+        for di, dj in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+            nb = (i + di, j + dj)
+            p, q = P(i, j), P(*nb)
+            hit = {cid for seg, cid in buckets.get((i, j), ()) if _cross(p, q, *seg)}
+            if hit:
+                bounds.setdefault((i, j), set()).update(hit)
+                cut.add((i, j))
+            elif nb in members and (di, dj) in ((1, 0), (0, 1)):
+                parent[find((i, j))] = find(nb)
+    groups = {}
+    for k in members:
+        groups.setdefault(find(k), []).append(k)
+    out = []
+    for g in groups.values():
+        gs = set(g)
+        # depth: steps to the group's edge (a neighbour outside it or across a curve)
+        edge = [k for k in g if k in cut or any((k[0] + a, k[1] + b) not in gs for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)))]
+        depth = {k: 0 for k in edge}
+        frontier = list(edge)
+        while frontier:
+            nxt = []
+            for (i, j) in frontier:
+                for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    k = (i + a, j + b)
+                    if k in gs and k not in depth:
+                        depth[k] = depth[(i, j)] + 1
+                        nxt.append(k)
+            frontier = nxt
+        best = max(g, key=lambda k: (depth.get(k, 0), -abs(k[0] - nx / 2) - abs(k[1] - ny / 2)))
+        cx = sum(P(*k)[0] for k in g) / len(g)
+        cy = sum(P(*k)[1] for k in g) / len(g)
+        out.append({'point': [round(c, 6) for c in P(*best)], 'curves': set().union(*[bounds.get(k, set()) for k in g]),
+                    'centroid': (cx, cy), 'area': len(g) * step * step})
+    out.sort(key=lambda r: -r['area'])
+    return out
+
+
+def merge_regions(groups, sc_profiles):
+    """grid groups -> one per SolidCraft profile (sketch.inspect's): a group belongs to the profile
+    whose boundary curves include all the curves the group met, nearest by centroid; a profile
+    reached by several groups (a region the grid split at a narrow neck) keeps the largest."""
+    if not sc_profiles:
+        return groups
+    chosen = {}
+    for g in groups:
+        bound = lambda p: set(p.get('curves') or []).union(*[set(h) for h in p.get('holes') or []])
+        best = max((len(g['curves'] & bound(p)) for p in sc_profiles), default=0)
+        cands = [p for p in sc_profiles if best and len(g['curves'] & bound(p)) == best]
+        if not cands:
+            return groups                                # cannot tell: keep every group
+        c = min(cands, key=lambda p: math.dist(g['centroid'], p.get('centroid_sketch') or (0, 0)))
+        if c['index'] not in chosen or chosen[c['index']]['area'] < g['area']:
+            chosen[c['index']] = g
+    return list(chosen.values())
+
+
+def profile_interior(sk, profiles):
+    """a point (sketch mm) inside the first profile (its pick point, or a point inside its loop)"""
+    if not profiles:
+        return None
+    if 'point' in profiles[0]:
+        return tuple(profiles[0]['point'])
+    pts = region_points(sk, [profiles[0].get('curves') or []], [])
+    return tuple(pts[0]['point']) if pts else None
+
+
+def sketch_to_world(sk, q):
+    o, xd, yd = sk['origin'], sk['x_dir'], sk['y_dir']
+    return [o[i] + q[0] * xd[i] + q[1] * yd[i] for i in range(3)]
+
+
+def classify_world(design, bodies, points):
+    """'in' / 'out' / 'on' for each point against the union of the bodies"""
+    chunks = [points[i:i + 256] for i in range(0, len(points), 256)]
+    res = query(design, [{'command': 'inspect.classify_points', 'params': {'body': b, 'points': ch}}
+                         for ch in chunks for b in bodies])
+    state = ['out'] * len(points)
+    for ci in range(len(chunks)):
+        for bi in range(len(bodies)):
+            r = res[ci * len(bodies) + bi] if ci * len(bodies) + bi < len(res) else None
+            for k, c in enumerate((r or {}).get('results', []) if isinstance(r, dict) else []):
+                cl = {'inside': 'in', 'outside': 'out'}.get(c.get('class'), c.get('class')) if isinstance(c, dict) else None
+                if cl == 'in' or (cl == 'on' and state[ci * 256 + k] == 'out'):
+                    state[ci * 256 + k] = cl
+    return state
+
+
+def to_next_point(design, bodies, sk, profiles, direction, reach=2000.0):
+    """To Next: the first point where a ray from inside the profile, along the extrusion
+    direction, goes from material to air or air to material on the body built so far."""
+    q = profile_interior(sk, profiles)
+    if q is None or not bodies:
+        return None
+    return ray_crossing(design, bodies, sketch_to_world(sk, q), direction, reach)
+
+
+def ray_crossing(design, bodies, P, direction, reach=2000.0):
+    """the first point along the ray from P where it passes between material and air"""
+    n = math.sqrt(sum(x * x for x in direction)) or 1.0
+    D = [x / n for x in direction]
+    at = lambda t: [P[i] + t * D[i] for i in range(3)]
+
+    def classify(ts):
+        return classify_world(design, bodies, [at(t) for t in ts])
+    ts = [1e-3] + [reach * (k / 400) ** 2 for k in range(1, 401)]     # fine near the sketch, coarse far away
+    st = classify(ts)
+    first = next((s for s in st if s != 'on'), None)
+    k = next((k for k in range(1, len(st)) if st[k] not in ('on', first)), None)
+    if first is None or k is None:
+        return None
+    lo, hi = ts[k - 1], ts[k]
+    for _ in range(4):                                   # narrow the crossing down (to ~1e-6 of reach)
+        sub = [lo + (hi - lo) * j / 16 for j in range(17)]
+        s2 = classify(sub)
+        j = next((j for j in range(1, 17) if s2[j] not in ('on', first)), 16)
+        lo, hi = sub[j - 1], sub[j]
+    return [round(x, 6) for x in at((lo + hi) / 2)]
 
 
 class EdgeFinder:
@@ -948,9 +1303,18 @@ def solidify(step, dest):
 
 
 # --------------------------------------------------------------------------------- main
-def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None):
+FALLBACKS = ('solid', 'partial')
+
+
+def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='solid'):
+    """fallback - what a part gets when its feature tree cannot be rebuilt completely:
+         'solid'   the exact solid + every parameter and sketch (the shape is always right)
+         'partial' the native tree up to the first feature that cannot be rebuilt, which the
+                   report names together with the features after it (stays fully editable)"""
+    if fallback not in FALLBACKS:
+        raise ValueError(f'fallback must be one of {FALLBACKS}')
     part = Part(out_dir)
-    rep = {'part': name or os.path.basename(dest), 'notes': part.notes}
+    rep = {'part': name or os.path.basename(dest), 'notes': part.notes, 'fallback': fallback}
     n_params = part.parameters()
     param_cmds = list(part.cmds)
 
@@ -973,7 +1337,11 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None):
     keep = (lambda tag: os.path.join(keep_dir, f'{os.path.basename(dest)}.{tag}.script.json')) if keep_dir else (lambda tag: None)
     has_faces = os.path.exists(part.step) and 'ADVANCED_FACE' in open(part.step, encoding='latin-1').read()
     literals = getattr(part, 'literals', None)
-    try_native = bool(solid_feats) and not unsupported
+    partial = fallback == 'partial'
+    # partial mode builds what it can even when a later feature is unsupported
+    try_native = bool(solid_feats) and (partial or not unsupported)
+    # in partial mode a base / derived body (Reference) is a feature it cannot rebuild yet
+    native_feats = feats if partial else solid_feats
 
     def record_clean(dropped, errs):
         rep['dropped_sketch_commands'] = len(dropped)
@@ -1006,8 +1374,15 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None):
     else:
         # clean the parameter + sketch part once and reuse it for every build below
         with tempfile.TemporaryDirectory() as td:
-            _, base_errs, dropped, cleaned = run_script_robust(param_cmds + sk_cmds, os.path.join(td, 'base.sc'),
-                                                               literals=literals)
+            base = os.path.join(td, 'base.sc')
+            ok_base, base_errs, dropped, cleaned = run_script_robust(param_cmds + sk_cmds, base, literals=literals)
+            # SolidCraft's own regions of each sketch, to pick Inventor's profiles from them
+            if ok_base and try_native and sketches:
+                names = [s['name'] for s in sketches.values()]
+                for s, r in zip(sketches.values(), query(base, [{'command': 'sketch.inspect', 'params': {'sketch': n}}
+                                                                for n in names])):
+                    if isinstance(r, dict) and isinstance(r.get('profiles'), list):
+                        s['sc_profiles'] = r['profiles']
         record_clean(dropped, base_errs)
         param_cmds, sk_cmds = split_clean(cleaned)
 
@@ -1015,13 +1390,29 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None):
     rep['exact'] = {'volume_mm3': exact and round(exact['volume'], 3), 'bbox': exact and exact['bbox']}
 
     fx_cmds, fx_problems = [], []
+    stopped_at = None                       # (index in native_feats, why) of the first feature not rebuilt
     if try_native:
         with tempfile.TemporaryDirectory() as td:
             finder, bodies = None, []
-            for f in solid_feats:
+            for fi, f in enumerate(native_feats):
                 st = f.get('subtype')
-                if st in ('Extrude', 'Revolve'):
+                if st in IGNORED_FEATURES:
+                    cmd, why = None, 'base / derived body (not rebuilt yet)'
+                elif st not in NATIVE_FEATURES:
+                    cmd, why = None, f'{st} not supported yet'
+                elif st in ('Extrude', 'Revolve'):
                     cmd, why = (part.extrude if st == 'Extrude' else part.revolve)(f, sketches)
+                    if cmd and '_to_next' in cmd['params']:
+                        tn = cmd['params'].pop('_to_next')
+                        state = os.path.join(td, 'state.sc')
+                        ok, _ = run_script(param_cmds + sk_cmds + fx_cmds, state)
+                        hit = to_next_point(state, bodies, tn['sketch'], tn['profiles'], tn['dir']) if ok else None
+                        if hit:
+                            cmd['params']['to'] = hit
+                            for k in ('direction', 'distance2'):
+                                cmd['params'].pop(k, None)
+                        else:
+                            cmd, why = None, 'To Next: no face found along the extrusion'
                     if cmd and cmd['params'].get('operation') == 'new':
                         bodies.append(f'Body{len(bodies) + 1}')
                         cmd['params']['body_name'] = bodies[-1]
@@ -1052,21 +1443,109 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None):
                             continue
                 elif st == 'Mirror':
                     cmd, why = part.mirror(f, bodies)
+                elif st == 'Hole':
+                    cmd, why = part.hole(f, sketches)
+                    if cmd:
+                        hp = cmd['params']
+                        sk, d = hp.pop('_sketch'), hp.pop('_dir')
+                        g = sk['geo'].get(hp['points'][0])
+                        P = sketch_to_world(sk, g[1]) if g and g[0] == 'P' else None
+                        state = os.path.join(td, 'state.sc')
+                        ok = P is not None and bodies and run_script(param_cmds + sk_cmds + fx_cmds, state)[0]
+                        if not ok:
+                            cmd, why = None, 'hole: nothing to drill yet'
+                        else:
+                            n = math.sqrt(sum(x * x for x in d)) or 1.0
+                            d = [x / n for x in d]
+                            fwd, back = classify_world(state, bodies, [[P[i] + 0.01 * d[i] for i in range(3)],
+                                                                       [P[i] - 0.01 * d[i] for i in range(3)]])
+                            # SolidCraft drills into the material beside the sketch plane; flip
+                            # when Inventor drills the other way
+                            if back == 'in' and fwd != 'in':
+                                hp['flip'] = True
+                            tp = hp.pop('_to_plane', None)
+                            if tp:
+                                dn = sum(a * b for a, b in zip(d, tp['normal']))
+                                if abs(dn) < 1e-9:
+                                    cmd, why = None, 'hole: To plane parallel to the hole'
+                                else:
+                                    t = sum((tp['center'][i] - P[i]) * tp['normal'][i] for i in range(3)) / dn
+                                    hp['to'] = [round(P[i] + t * d[i], 6) for i in range(3)]
+                            if cmd and hp.pop('_to_face', None):
+                                if finder is None:
+                                    finder = EdgeFinder(part.step, td)
+                                hit = ray_crossing(finder.exact, finder.bodies, P, d) if finder.bodies else None
+                                if hit:
+                                    hp['depth'] = round(math.dist(P, hit), 6)
+                                else:
+                                    cmd, why = None, 'hole: To face depth not found on the exact solid'
                 else:
                     cmd, why = None, f'{st} not supported'
                 if cmd:
                     fx_cmds.append(cmd)
                 else:
                     fx_problems.append(f'{f.get("name")}: {why}')
+                    stopped_at = (fi, why)
                     break
     rep.update({'unsupported_features': unsupported, 'feature_problems': fx_problems})
 
     native_ok = False
-    if fx_cmds and not fx_problems:
+    if fx_cmds and (not fx_problems or partial):
         ok, errs = run_script(param_cmds + sk_cmds + fx_cmds, dest, keep('native'))
+        if partial and errs:
+            # a feature SolidCraft refused: keep the tree before it and stop there
+            m = STEP_ERR.search(' '.join(errs))
+            k = int(m.group(1)) - 1 - len(param_cmds) - len(sk_cmds) if m else -1
+            if 0 <= k < len(fx_cmds):
+                def owner(cmd_name):
+                    """the feature a command belongs to (a fillet split per body is Name, Name_2 ...)"""
+                    for i, f in enumerate(native_feats):
+                        n = f.get('name') or ''
+                        if cmd_name == n or (cmd_name.startswith(n + '_') and cmd_name[len(n) + 1:].isdigit()):
+                            return i
+                    return None
+                fi = owner(fx_cmds[k]['params'].get('name') or '')
+                why = f'SolidCraft refused it: {" ".join(errs)[-160:]}'
+                if fi is not None:
+                    if stopped_at is None or fi < stopped_at[0]:
+                        stopped_at = (fi, why)
+                        fx_problems.append(f'{native_feats[fi].get("name")}: {why}')
+                    # keep only the commands of the features before it
+                    k = next(j for j, c in enumerate(fx_cmds) if owner(c['params'].get('name') or '') == fi)
+                    fx_cmds = fx_cmds[:k]
+                    ok, errs = run_script(param_cmds + sk_cmds + fx_cmds, dest, keep('native')) if fx_cmds \
+                        else run_script(param_cmds + sk_cmds, dest, keep('native'))
         got = measure(dest) if ok else None
         rep['native'] = {'errors': errs[:25], 'volume_mm3': got and round(got['volume'], 3), 'bbox': got and got['bbox']}
-        native_ok = ok and same(got, exact)
+        native_ok = ok and not fx_problems and same(got, exact)
+        if partial and ok and not errs:
+            rep['exact'] = rep.get('exact') or {}
+            if stopped_at is None:
+                rep['result'] = 'native' if native_ok else 'native (differs from exact solid)'
+            else:
+                rep['result'] = 'partial-native'
+            if stopped_at is not None:
+                f = native_feats[stopped_at[0]]
+                rep['stopped_at'] = {'feature': f.get('name'), 'type': f.get('subtype'), 'why': stopped_at[1]}
+                rep['not_rebuilt'] = [f'{g.get("name")} ({g.get("subtype")})' for g in native_feats[stopped_at[0]:]]
+                rep['why_not_native'] = f'stopped at {f.get("name")} ({f.get("subtype")}): {stopped_at[1]}'[:300]
+            elif not native_ok:
+                rep['why_not_native'] = 'native rebuild did not match the exact solid'
+            with open(dest + '.report.json', 'w', encoding='utf-8') as fh:
+                json.dump(rep, fh, indent=1)
+            return rep
+    if partial and stopped_at is not None and not fx_cmds:
+        # the very first feature cannot be rebuilt: parameters + sketches, nothing else
+        ok, errs = run_script(param_cmds + sk_cmds, dest, keep('native'))
+        f = native_feats[stopped_at[0]]
+        rep.update(result='partial-native (no features)' if ok else 'failed',
+                   stopped_at={'feature': f.get('name'), 'type': f.get('subtype'), 'why': stopped_at[1]},
+                   not_rebuilt=[f'{g.get("name")} ({g.get("subtype")})' for g in native_feats[stopped_at[0]:]],
+                   why_not_native=f'stopped at {f.get("name")} ({f.get("subtype")}): {stopped_at[1]}'[:300],
+                   step_build={'errors': errs[:25]})
+        with open(dest + '.report.json', 'w', encoding='utf-8') as fh:
+            json.dump(rep, fh, indent=1)
+        return rep
     if native_ok:
         rep['result'] = 'native'
     else:
@@ -1125,9 +1604,10 @@ if __name__ == '__main__':
     ap.add_argument('dest')
     ap.add_argument('--name')
     ap.add_argument('--keep-scripts')
+    ap.add_argument('--fallback', choices=FALLBACKS, default='solid')
     a = ap.parse_args()
     if a.keep_scripts:
         os.makedirs(a.keep_scripts, exist_ok=True)
-    r = translate(a.out_dir, a.dest, a.name, a.keep_scripts)
+    r = translate(a.out_dir, a.dest, a.name, a.keep_scripts, fallback=a.fallback)
     print(json.dumps({k: r[k] for k in ('part', 'result', 'parameters', 'sketches') if k in r}),
           r.get('why_not_native', ''))
