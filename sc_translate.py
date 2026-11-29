@@ -15,7 +15,7 @@ volume and bounding box. If the native build is missing or does not match, the d
 rebuilt as: exact STEP body + all parameters + all sketches, so nothing is lost.
 Writes <dest>.report.json next to the design.
 """
-import argparse, json, math, os, re, subprocess, sys, tempfile
+import argparse, json, math, os, re, shutil, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tool_paths import freecadcmd, solidcraft_cli
@@ -232,6 +232,8 @@ class Part:
             hops += 1
         return None
 
+    SKETCH_GEOMETRY = {'Point2D', 'Line2D', 'Circle2D', 'Ellipse2D', 'BSplineCurve2D', 'Spline2D', 'OffsetSpline2D'}
+
     def is_construction(self, e):
         f2 = e['props'].get('flags2') if isinstance(e['props'].get('flags2'), int) else 0
         return bool(e.get('construction')) or bool(f2 & 0x04080000) or \
@@ -254,6 +256,13 @@ class Part:
                           'params': {'plane': {'origin': origin, 'x_dir': xd, 'y_dir': yd}, 'name': name}})
         ents = [self.node(ref(e)) for e in p.get('entities') or []]
         ents = [e for e in ents if e]
+        # the sketch's own list misses entities that sit in groups (blocks, inserted DXF,
+        # patterns): take every geometry / constraint / dimension node that belongs to it
+        listed = {e['index'] for e in ents}
+        ents += sorted((n for n in self.N.values()
+                        if n['index'] not in listed and ref((n.get('props') or {}).get('sketch')) == sk['index']
+                        and (n.get('type') in self.SKETCH_GEOMETRY or str(n.get('type')).startswith(('Geometric_', 'Dimension_')))),
+                       key=lambda n: n['index'])
         sc_id, ai_map, counters = {}, {}, {'c': 0, 'a': 0, 'e': 0, 'l': 0}
         splines = {}                                     # sid -> (poles mm, degree, knots, weights)
         unsupported = 0
@@ -788,9 +797,10 @@ class Part:
             ec = self.node(ref(sn['props'].get('edges')))
             count += len((ec or {}).get('props', {}).get('items') or [])
         radii.discard(None)
-        if len(radii) != 1:
-            return None, 'fillet sets with different radii'
-        return {'radius': radii.pop(), 'count': count}, None
+        if not radii:
+            return None, 'fillet without radius'
+        # several sets of different radii: translate() finds each radius's edges on its own
+        return {'radius': sorted(radii)[0], 'radii': sorted(radii), 'count': count}, None
 
     def chamfer_spec(self, f):
         d1, d2 = self.prop(f, 2), self.prop(f, 3)
@@ -831,13 +841,23 @@ class Part:
         if feats:
             prm['features'] = feats
         else:
-            coll = self.prop(f, 0x0A)
+            coll = self.prop(f, 0x0A) or self.prop(f, 0x09)
+            items = [self.node(ref(r)) for r in (coll or {}).get('props', {}).get('items') or []]
             names = []
-            for r in (coll or {}).get('props', {}).get('items') or []:
-                b = self.node(ref(r))
+            for b in items:
                 m = re.match(r'^Solid(\d+)$', (b or {}).get('name') or '')
                 if m and f'Body{m.group(1)}' in bodies:
                     names.append(f'Body{m.group(1)}')
+            if not names and items and bodies:
+                # unnamed SurfaceBody nodes: the only body so far, or by creation order
+                if len(bodies) == 1:
+                    names = list(bodies)
+                else:
+                    order = sorted(n['index'] for n in self.by_type('SurfaceBody'))
+                    for b in items:
+                        k = order.index(b['index']) if b and b['index'] in order else -1
+                        if 0 <= k < len(bodies):
+                            names.append(bodies[k])
             if not names:
                 return None, 'mirrored bodies not resolved'
             prm['bodies'] = names
@@ -1381,7 +1401,12 @@ def same(a, b, vol_tol=2e-3, box_tol=0.05):
     return all(abs(a['bbox'][k][i] - b['bbox'][k][i]) <= box_tol for k in range(2) for i in range(3))
 
 
-def run_script(cmds, dest, keep=None):
+def run_script(cmds, dest, keep=None, base=None):
+    """run cmds and save dest; with base (a saved design) they run on top of it, which spares
+    rebuilding its parameters and sketches (seconds for a sketch with thousands of curves)."""
+    if base and not cmds:
+        shutil.copyfile(base, dest)
+        return True, []
     script = {'about': {'generator': 'sc_translate.py (Inventor via InventorLoader)'}, 'commands': cmds}
     with tempfile.TemporaryDirectory() as td:
         sp = os.path.join(td, 'script.json')
@@ -1391,7 +1416,8 @@ def run_script(cmds, dest, keep=None):
             with open(keep, 'w', encoding='utf-8') as f:
                 json.dump(script, f, indent=1)
         res = os.path.join(td, 'res.json')
-        code, so, se = sc('run', sp, '--save', dest, '--allow-errors', '--results', '--json-out', res, '--quiet')
+        code, so, se = sc('run', sp, *(['--in', base] if base else []), '--save', dest, '--allow-errors',
+                          '--results', '--json-out', res, '--quiet')
         results = []
         if os.path.exists(res):
             with open(res, encoding='utf-8') as f:
@@ -1477,6 +1503,11 @@ FALLBACKS = ('solid', 'partial')
 
 
 def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='solid'):
+    with tempfile.TemporaryDirectory() as work:
+        return _translate(out_dir, dest, name, keep_dir, stl_hint, fallback, work)
+
+
+def _translate(out_dir, dest, name, keep_dir, stl_hint, fallback, work):
     """fallback - what a part gets when its feature tree cannot be rebuilt completely:
          'solid'   the exact solid + every parameter and sketch (the shape is always right)
          'partial' the native tree up to the first feature that cannot be rebuilt, which the
@@ -1507,6 +1538,16 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
     keep = (lambda tag: os.path.join(keep_dir, f'{os.path.basename(dest)}.{tag}.script.json')) if keep_dir else (lambda tag: None)
     has_faces = os.path.exists(part.step) and 'ADVANCED_FACE' in open(part.step, encoding='latin-1').read()
     literals = getattr(part, 'literals', None)
+    base_sc = None                          # the saved parameters + sketches, once built
+
+    def run_fx(fx, dest_path, keep_path=None):
+        """build parameters + sketches + fx: on top of the saved base when there is one"""
+        if keep_path:
+            with open(keep_path, 'w', encoding='utf-8') as fh:
+                json.dump({'commands': param_cmds + sk_cmds + fx}, fh, indent=1)
+        if base_sc:
+            return run_script(fx, dest_path, base=base_sc)
+        return run_script(param_cmds + sk_cmds + fx, dest_path)
     partial = fallback == 'partial'
     # partial mode builds what it can even when a later feature is unsupported
     try_native = bool(solid_feats) and (partial or not unsupported)
@@ -1543,16 +1584,17 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
             return rep
     else:
         # clean the parameter + sketch part once and reuse it for every build below
-        with tempfile.TemporaryDirectory() as td:
-            base = os.path.join(td, 'base.sc')
-            ok_base, base_errs, dropped, cleaned = run_script_robust(param_cmds + sk_cmds, base, literals=literals)
-            # SolidCraft's own regions of each sketch, to pick Inventor's profiles from them
-            if ok_base and try_native and sketches:
-                names = [s['name'] for s in sketches.values()]
-                for s, r in zip(sketches.values(), query(base, [{'command': 'sketch.inspect', 'params': {'sketch': n}}
-                                                                for n in names])):
-                    if isinstance(r, dict) and isinstance(r.get('profiles'), list):
-                        s['sc_profiles'] = r['profiles']
+        base = os.path.join(work, 'base.sc')
+        ok_base, base_errs, dropped, cleaned = run_script_robust(param_cmds + sk_cmds, base, literals=literals)
+        # SolidCraft's own regions of each sketch, to pick Inventor's profiles from them
+        if ok_base and try_native and sketches:
+            names = [s['name'] for s in sketches.values()]
+            for s, r in zip(sketches.values(), query(base, [{'command': 'sketch.inspect', 'params': {'sketch': n}}
+                                                            for n in names])):
+                if isinstance(r, dict) and isinstance(r.get('profiles'), list):
+                    s['sc_profiles'] = r['profiles']
+        if ok_base and not base_errs:
+            base_sc = base
         record_clean(dropped, base_errs)
         param_cmds, sk_cmds = split_clean(cleaned)
 
@@ -1575,7 +1617,7 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
                     if cmd and '_to_next' in cmd['params']:
                         tn = cmd['params'].pop('_to_next')
                         state = os.path.join(td, 'state.sc')
-                        ok, _ = run_script(param_cmds + sk_cmds + fx_cmds, state)
+                        ok, _ = run_fx(fx_cmds, state)
                         hit = to_next_point(state, bodies, tn['sketch'], tn['profiles'], tn['dir']) if ok else None
                         if hit:
                             cmd['params']['to'] = hit
@@ -1593,24 +1635,33 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
                         if finder is None:
                             finder = EdgeFinder(part.step, td)
                         state = os.path.join(td, 'state.sc')
-                        ok, _ = run_script(param_cmds + sk_cmds + fx_cmds, state)
-                        size = part._value(spec.get('radius') or spec.get('distance'))
-                        changed = finder.changed_edges(state, bodies, size=size, kind=st.lower()) if ok else []
-                        if not changed:
+                        ok, _ = run_fx(fx_cmds, state)
+                        groups, used = [], set()
+                        for expr in (spec.get('radii') or [spec.get('radius') or spec.get('distance')]):
+                            size = part._value(expr)
+                            found = finder.changed_edges(state, bodies, size=size, kind=st.lower()) if ok else []
+                            found = [(b, p) for b, p in found if tuple(p) not in used]
+                            used.update(tuple(p) for _, p in found)
+                            if found:
+                                groups.append((expr, found))
+                        if not groups:
                             why = 'could not find the edges it acted on'
                         else:
-                            by_body = {}
-                            for b, p in changed:
-                                by_body.setdefault(b, []).append(p)
-                            for k, (b, pts) in enumerate(sorted(by_body.items())):
-                                prm = {'edges': pts, 'tangent_chain': False, 'body': b,
-                                       'name': f.get('name') if k == 0 else f'{f.get("name")}_{k + 1}'}
-                                if st == 'Fillet':
-                                    prm['radius'] = spec['radius']
-                                    fx_cmds.append({'command': 'solid.fillet', 'params': prm})
-                                else:
-                                    prm.update({k2: v for k2, v in spec.items()})
-                                    fx_cmds.append({'command': 'solid.chamfer', 'params': prm})
+                            n_cmd = 0
+                            for expr, changed in groups:
+                                by_body = {}
+                                for b, p in changed:
+                                    by_body.setdefault(b, []).append(p)
+                                for b, pts in sorted(by_body.items()):
+                                    n_cmd += 1
+                                    prm = {'edges': pts, 'tangent_chain': False, 'body': b,
+                                           'name': f.get('name') if n_cmd == 1 else f'{f.get("name")}_{n_cmd}'}
+                                    if st == 'Fillet':
+                                        prm['radius'] = expr
+                                        fx_cmds.append({'command': 'solid.fillet', 'params': prm})
+                                    else:
+                                        prm.update({k2: v for k2, v in spec.items()})
+                                        fx_cmds.append({'command': 'solid.chamfer', 'params': prm})
                             continue
                 elif st == 'Mirror':
                     cmd, why = part.mirror(f, bodies)
@@ -1622,7 +1673,7 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
                         g = sk['geo'].get(hp['points'][0])
                         P = sketch_to_world(sk, g[1]) if g and g[0] == 'P' else None
                         state = os.path.join(td, 'state.sc')
-                        ok = P is not None and bodies and run_script(param_cmds + sk_cmds + fx_cmds, state)[0]
+                        ok = P is not None and bodies and run_fx(fx_cmds, state)[0]
                         if not ok:
                             cmd, why = None, 'hole: nothing to drill yet'
                         else:
@@ -1662,11 +1713,11 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
 
     native_ok = False
     if fx_cmds and (not fx_problems or partial):
-        ok, errs = run_script(param_cmds + sk_cmds + fx_cmds, dest, keep('native'))
+        ok, errs = run_fx(fx_cmds, dest, keep('native'))
         if partial and errs:
             # a feature SolidCraft refused: keep the tree before it and stop there
             m = STEP_ERR.search(' '.join(errs))
-            k = int(m.group(1)) - 1 - len(param_cmds) - len(sk_cmds) if m else -1
+            k = int(m.group(1)) - 1 - (0 if base_sc else len(param_cmds) + len(sk_cmds)) if m else -1
             if 0 <= k < len(fx_cmds):
                 def owner(cmd_name):
                     """the feature a command belongs to (a fillet split per body is Name, Name_2 ...)"""
@@ -1684,8 +1735,7 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
                     # keep only the commands of the features before it
                     k = next(j for j, c in enumerate(fx_cmds) if owner(c['params'].get('name') or '') == fi)
                     fx_cmds = fx_cmds[:k]
-                    ok, errs = run_script(param_cmds + sk_cmds + fx_cmds, dest, keep('native')) if fx_cmds \
-                        else run_script(param_cmds + sk_cmds, dest, keep('native'))
+                    ok, errs = run_fx(fx_cmds, dest, keep('native'))
         got = measure(dest) if ok else None
         rep['native'] = {'errors': errs[:25], 'volume_mm3': got and round(got['volume'], 3), 'bbox': got and got['bbox']}
         native_ok = ok and not fx_problems and same(got, exact)
@@ -1707,7 +1757,7 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
             return rep
     if partial and stopped_at is not None and not fx_cmds:
         # the very first feature cannot be rebuilt: parameters + sketches, nothing else
-        ok, errs = run_script(param_cmds + sk_cmds, dest, keep('native'))
+        ok, errs = run_fx([], dest, keep('native'))
         f = native_feats[stopped_at[0]]
         rep.update(result='partial-native (no features)' if ok else 'failed',
                    stopped_at={'feature': f.get('name'), 'type': f.get('subtype'), 'why': stopped_at[1]},
