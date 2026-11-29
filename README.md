@@ -15,7 +15,7 @@ For every part it recovers the parameters (with their real expressions), the 2D 
 
 | Stage | Script | What it does |
 |---|---|---|
-| 1. Decode parts | `batch_decode.py` → `il_decode.py` | Runs the [InventorLoader](https://github.com/jmplonka/InventorLoader) readers headless inside FreeCAD's console and dumps every decoded node (parameters + formulas, sketches, features, profiles, edge sets) to JSON, plus the exact solid as STEP (ACIS → STEP). Parts missing from the live folders are recovered from the newest `OldVersions` backup. |
+| 1. Decode parts | `batch_decode.py` → `il_decode.py` | Runs the [InventorLoader](https://github.com/jmplonka/InventorLoader) readers (vendored, on plain Python) and dumps every decoded node (parameters + formulas, sketches, features, profiles, edge sets) to JSON, plus the exact solid as STEP: [cadmpeg](https://github.com/cadmpeg/cadmpeg) decodes the stored ACIS solid, with InventorLoader's own Acis2Step as a fallback when FreeCAD is installed. Parts missing from the live folders are recovered from the newest `OldVersions` backup. |
 | 2. Decode assemblies | `batch_decode.py --assemblies` | Dumps each `.iam`'s occurrence segment: component definitions, occurrence ids and 4×4 placements. |
 | 3. Translate parts | `batch_translate.py` → `sc_translate.py` | Writes a SolidCraft command script per part and runs it with `solidcraft-cli`, then verifies volume + bounding box against the exact solid. |
 | 2b. Recover references | `resolve_refs.py` + `batch_decode.py --extra` | Finds every file an assembly references (its `UFRxDoc` stream keeps the original paths) that the live folders lack, and decodes the newest `OldVersions` backup of each; repeat until nothing new appears. |
@@ -48,11 +48,16 @@ Parts that cannot be rebuilt natively are written in a single SolidCraft run (pa
 
 ## Requirements
 
-* Python 3.10+ with `olefile` and `openpyxl` (`pip install olefile openpyxl`)
-* [FreeCAD](https://www.freecad.org/) 1.x with the **InventorLoader** add-on installed in its `Mod` folder, and `xlrd xlwt xlutils olefile` installed into FreeCAD's own Python
+* Python 3.10+ with `pip install -r requirements.txt` (`olefile openpyxl xlrd xlwt xlutils`)
 * [SolidCraft](https://github.com/storytold) with `solidcraft-cli`
+* [cadmpeg](https://github.com/cadmpeg/cadmpeg) 0.6.12+ (Apache-2.0) for the exact solid: unzip its release build to `%LOCALAPPDATA%\Programs\cadmpeg`, put it on `PATH`, or use its installer
+* Optional: [FreeCAD](https://www.freecad.org/) 1.x, with `xlrd xlwt xlutils olefile` installed into FreeCAD's own Python. It is a fallback for the exact solid (InventorLoader's Acis2Step needs FreeCAD's geometry kernel) and sews surface-only models.
 
-Programs are found automatically; override with `FREECADCMD` and `SOLIDCRAFT_CLI`.
+InventorLoader's file readers are included in [`vendor/InventorLoader`](vendor/README.md), so the add-on does not need installing. `freecad_shim.py` provides the parts of FreeCAD they use while reading, so the decoder runs on plain Python. `batch_decode.py --engine python` (the default when cadmpeg is installed) uses no FreeCAD at all; `--engine freecad` runs the same readers under FreeCAD's console, which also enables the Acis2Step fallback.
+
+The exact solid is written by the first route that produces faces: cadmpeg, then Acis2Step (FreeCAD only), then cadmpeg writing despite its own check's findings. `IL_STEP_ROUTES` changes the order. On a sample of 120 parts, cadmpeg's solid matched Acis2Step's (volume and box) on 85, and was a closed solid where Acis2Step's was an open shell on 31 more.
+
+Programs are found automatically; override with `FREECADCMD`, `SOLIDCRAFT_CLI` and `CADMPEG`.
 
 ## Usage
 
@@ -83,4 +88,4 @@ Source files are never modified: the decoder works on copies (InventorLoader wri
 
 ## License
 
-GPL-2.0-or-later. This project drives and builds on [InventorLoader](https://github.com/jmplonka/InventorLoader) (GPL-2.0) by Jens M. Plonka. Autodesk and Inventor are trademarks of Autodesk, Inc.; this project is not affiliated with Autodesk or SolidCraft.
+GPL-2.0-or-later. This project includes and builds on [InventorLoader](https://github.com/jmplonka/InventorLoader) (GPL-2.0) by Jens M. Plonka; its readers are in `vendor/InventorLoader` under their own license. Autodesk and Inventor are trademarks of Autodesk, Inc.; this project is not affiliated with Autodesk or SolidCraft.
