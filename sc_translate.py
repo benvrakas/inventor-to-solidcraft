@@ -255,6 +255,7 @@ class Part:
         ents = [self.node(ref(e)) for e in p.get('entities') or []]
         ents = [e for e in ents if e]
         sc_id, ai_map, counters = {}, {}, {'c': 0, 'a': 0, 'e': 0, 'l': 0}
+        splines = {}                                     # sid -> (poles mm, degree, knots, weights)
         unsupported = 0
 
         def pid(r):
@@ -322,7 +323,35 @@ class Part:
                     'minor_radius': mm(b), 'connect': False}})
                 counters['l'] += 2
                 sc_id[e['index']] = sid
-            elif t in ('Spline2D', 'BSpline2D', 'OffsetSpline2D', 'SplineHandle2D'):
+            elif t == 'BSplineCurve2D':
+                # control point spline: poles (cm), degree (a2[2]), clamped knots (a3), weights (a4)
+                poles = (ep.get('poles') or {}).get('values') or []
+                a2 = ep.get('a2') or []
+                deg = a2[2] if len(a2) > 2 and isinstance(a2[2], int) else None
+                knots = (ep.get('a3') or {}).get('values') or []
+                weights = (ep.get('a4') or {}).get('values') or []
+                if cons:
+                    continue                             # a construction spline bounds nothing
+                if not poles or not deg or len(knots) != len(poles) + deg + 1 or (weights and deg != 2):
+                    unsupported += 1
+                    continue
+                pts = [[mm(p[0]), mm(p[1])] for p in poles]
+                ctrl = list(pts)
+                # a clamped spline starts and ends on its end poles: join them to the sketch points there
+                ends = [ref(x) for x in (ep.get('points') or [])[:2]]
+                for k, pi in zip((0, -1), ends):
+                    q = vec(self.node(pi)['props'].get('pos')) if pid(pi) else None
+                    if q and math.hypot(mm(q[0]) - pts[k][0], mm(q[1]) - pts[k][1]) < 1e-3:
+                        ctrl[k] = pid(pi)
+                cmdp = {'points': ctrl, 'degree': deg, 'knots': knots}
+                if weights:
+                    cmdp['weights'] = weights
+                self.cmds.append({'command': 'sketch.spline.control_knots', 'params': cmdp})
+                counters['s'] = counters.get('s', 0) + 1
+                sid = f's{counters["s"]}'
+                sc_id[e['index']] = sid
+                splines[sid] = (pts, deg, knots, weights)
+            elif t in ('Spline2D', 'OffsetSpline2D', 'SplineHandle2D'):
                 unsupported += 1
         for e in ents:                                   # associative ids for profiles
             ai = self.ai_of(e)
@@ -349,6 +378,8 @@ class Part:
                 geo[sid] = ('C', sc_id.get(ref(ep.get('center'))), mm(ep.get('r')), *(ends if sid.startswith('a') else []))
             elif e['type'] == 'Ellipse2D':
                 geo[sid] = ('E',)
+            elif sid in splines:
+                geo[sid] = ('S',) + splines[sid]
         self.geo = geo
         skipped = 0
         for e in ents:
@@ -652,7 +683,7 @@ class Part:
         # islands as its holes). Otherwise Inventor's profile is a union of regions SolidCraft
         # sees separately (curves touching or crossing it): pick each of them by a point inside.
         drawn = {cid for cid, g in (sk.get('geo') or {}).items()
-                 if g[0] in ('L', 'C', 'E') and cid not in (sk.get('construction') or set())}
+                 if g[0] in ('L', 'C', 'E', 'S') and cid not in (sk.get('construction') or set())}
         if not holes and drawn <= {c for o in outers for c in o}:
             return [{'curves': c} for c in outers]      # nothing else drawn: one region per loop
         scp = sk.get('sc_profiles')
@@ -698,11 +729,28 @@ class Part:
             # To Next: SolidCraft has no such extent; translate() finds the next face on the body
             # built so far and extrudes To Object there (which then follows that face)
             prm['_to_next'] = {'dir': dirn or sk['normal'], 'sketch': sk, 'profiles': profs}
-        elif extent in (0, 1, 2):
+        elif extent in (0, 1, 2, 12):
             d1 = self.param_expr(ref((f['props'].get('properties') or [None] * 5)[4]))
             if not d1:
                 return None, 'no length'
             prm['distance'] = d1
+            if extent == 12:
+                # distance from a face or work plane (Inventor's "start from face")
+                fr = self.target_point(f, (0x11, 0x08))
+                if fr is None:
+                    return None, 'extrude start face not resolved'
+                prm['from'] = fr
+        elif extent in (6, 7):
+            # To (7) / From-To (6): a face (a point on it), a work plane or a point
+            to = self.target_point(f, (0x12, 0x0B, 0x19))
+            if to is None:
+                return None, 'extrude To target not resolved'
+            prm['to'] = to
+            if extent == 6:
+                fr = self.target_point(f, (0x11, 0x08))
+                if fr is None:
+                    return None, 'extrude From target not resolved'
+                prm['from'] = fr
         else:
             return None, f'extent type {extent} not supported'
         taper = self.prop(f, 5)
@@ -795,6 +843,20 @@ class Part:
             prm['bodies'] = names
             prm['combine'] = True
         return {'command': 'solid.mirror', 'params': prm}, None
+
+    def target_point(self, f, slots):
+        """a feature's face / work plane / point reference as a world point (mm): a face
+        reference (151280F0) carries a point on the face, a work plane its centre."""
+        for i in slots:
+            n = self.prop(f, i)
+            if not n:
+                continue
+            pr = n.get('props', {})
+            p = vec(pr.get('pos')) if n.get('type') in ('151280F0', 'Point3D') else \
+                vec(pr.get('center')) if n.get('type') == 'Plane' else None
+            if p:
+                return [mm(x) for x in p]
+        return None
 
     HOLE_TYPES = {0: 'drilled', 1: 'countersink', 2: 'counterbore', 3: 'counterbore'}   # 3 = spot face
 
@@ -981,6 +1043,23 @@ def curve_segments(geo, cid, n=48):
         arc = [(c[0] + r * math.cos(a0 + (a1 - a0) * k / n), c[1] + r * math.sin(a0 + (a1 - a0) * k / n))
                for k in range(n + 1)]
         return list(zip(arc, arc[1:]))
+    if g[0] == 'S':
+        poles, deg, knots, weights = g[1], g[2], g[3], g[4]
+        ws = weights or [1.0] * len(poles)
+        lo, hi = knots[deg], knots[-deg - 1]
+
+        def at(u):                                       # de Boor (rational when weighted)
+            k = max(deg, min(len(poles) - 1, next((i for i in range(deg, len(knots) - deg - 1)
+                                                    if knots[i] <= u < knots[i + 1]), len(poles) - 1)))
+            d = [[poles[j][0] * ws[j], poles[j][1] * ws[j], ws[j]] for j in range(k - deg, k + 1)]
+            for r in range(1, deg + 1):
+                for j in range(deg, r - 1, -1):
+                    den = knots[j + 1 + k - r] - knots[j + k - deg]
+                    a = (u - knots[j + k - deg]) / den if den else 0.0
+                    d[j] = [(1 - a) * d[j - 1][m] + a * d[j][m] for m in range(3)]
+            return (d[deg][0] / d[deg][2], d[deg][1] / d[deg][2])
+        pts = [at(lo + (hi - lo) * k / (2 * n)) for k in range(2 * n)] + [tuple(poles[-1])]
+        return list(zip(pts, pts[1:]))
     return None
 
 
@@ -1019,7 +1098,7 @@ def region_points(sk, outers, holes, grid=140):
     out_segs, hole_segs = loop_segs[:len(outers)], loop_segs[len(outers):]
     drawn = []                                           # (segment, curve id)
     for cid, g in geo.items():
-        if g[0] in ('L', 'C') and cid not in cons:
+        if g[0] in ('L', 'C', 'S') and cid not in cons:
             s = curve_segments(geo, cid)
             if s:
                 drawn += [(seg, cid) for seg in s]
@@ -1181,26 +1260,117 @@ class EdgeFinder:
         m = measure(self.exact) if ok else None
         self.bodies = [n for n in (m or {}).get('names', []) if n]
 
-    def changed_edges(self, design, body_names):
-        edges = []
-        for r in query(design, [{'command': 'model.edges', 'params': {'body': b}} for b in body_names]):
+    def changed_edges(self, design, body_names, size=None, kind='fillet', ring=24):
+        """edges whose midpoint left the final surface. With `size` (the fillet radius or chamfer
+        distance, mm) each candidate is also probed on a ring of points around it, 3 x size out,
+        in the plane across the edge: a fillet or chamfer leaves that ring as it was (the faces
+        further out are untouched), a later feature that cut the edge away changes it too, and
+        a ring half in material is a smooth (tangent) edge, which nothing rounds."""
+        edges, axes = [], {}
+        res = query(design, [{'command': 'model.edges', 'params': {'body': b}} for b in body_names] +
+                    ([{'command': 'model.faces', 'params': {'body': b}} for b in body_names] if size else []))
+        for r in res:
+            if isinstance(r, dict):
+                for f in r.get('faces', []) or []:
+                    ax = f.get('plane_normal') or (f.get('cylinder') or {}).get('axis') or (f.get('cone') or {}).get('axis')
+                    if ax:
+                        axes[(r.get('body'), f.get('name'))] = ax
+        for r in res:
             if isinstance(r, dict):
                 for e in r.get('edges', []) or []:
-                    if e.get('mid'):
-                        edges.append((r.get('body'), e['mid']))
+                    if not e.get('mid') or (size and '|' not in (e.get('name') or '|')):
+                        continue                         # no point / a seam (an edge of one face)
+                    s, en, m = e.get('start'), e.get('end'), e['mid']
+                    if s and en and math.dist(s, en) < 1e-6 and math.dist(s, m) > 1e-6:
+                        # a closed circle: start and mid are opposite; its axis is an adjacent
+                        # plane's normal or cylinder's axis, and the chord to orient the ring by
+                        # is its tangent at mid
+                        ax = next((axes[(r.get('body'), fn)] for fn in (e.get('name') or '').split('|')
+                                   if (r.get('body'), fn) in axes), None)
+                        if ax:
+                            c = [(s[i] + m[i]) / 2 for i in range(3)]
+                            rv = [m[i] - c[i] for i in range(3)]
+                            tg = [ax[1] * rv[2] - ax[2] * rv[1], ax[2] * rv[0] - ax[0] * rv[2], ax[0] * rv[1] - ax[1] * rv[0]]
+                            s = [m[i] - tg[i] for i in range(3)]
+                            en = [m[i] + tg[i] for i in range(3)]
+                    edges.append((r.get('body'), m, s, en))
         if not edges or not self.bodies:
             return []
-        on = [False] * len(edges)
-        for b in self.bodies:
-            for i0 in range(0, len(edges), 256):
-                chunk = edges[i0:i0 + 256]
-                res = query(self.exact, [{'command': 'inspect.classify_points',
-                                          'params': {'body': b, 'points': [p for _, p in chunk]}}])
-                cls = (res[0] or {}).get('results', []) if res and isinstance(res[0], dict) else []
-                for j, c in enumerate(cls):
-                    if isinstance(c, dict) and c.get('class') == 'on':
-                        on[i0 + j] = True
-        return [edges[i] for i in range(len(edges)) if not on[i]]
+        st = classify_world(self.exact, self.bodies, [e[1] for e in edges])
+        cand = [e for e, s in zip(edges, st) if s != 'on']
+        if not size or not cand:
+            return [(b, m) for b, m, _, _ in cand]
+        rho = 3.0 * size
+        probes, owners, small, small_owner = [], [], [], []
+        for k, (b, m, s, e) in enumerate(cand):
+            if not s or not e:
+                continue
+            t = [e[i] - s[i] for i in range(3)]
+            n = math.sqrt(sum(x * x for x in t))
+            if n < 1e-6:
+                continue                                 # a closed edge: no chord to orient the ring
+            t = [x / n for x in t]
+            a = [1.0, 0.0, 0.0] if abs(t[0]) < 0.9 else [0.0, 1.0, 0.0]
+            u = [t[1] * a[2] - t[2] * a[1], t[2] * a[0] - t[0] * a[2], t[0] * a[1] - t[1] * a[0]]
+            nu = math.sqrt(sum(x * x for x in u))
+            u = [x / nu for x in u]
+            v = [t[1] * u[2] - t[2] * u[1], t[2] * u[0] - t[0] * u[2], t[0] * u[1] - t[1] * u[0]]
+            for j in range(ring):
+                th = 2 * math.pi * (j + 0.5) / ring
+                probes.append([m[i] + rho * (math.cos(th) * u[i] + math.sin(th) * v[i]) for i in range(3)])
+                owners.append(k)
+            # a small ring on the body as it is now gives the wedge (its angle and bisector)
+            # without reaching past thin walls
+            for j in range(ring):
+                th = 2 * math.pi * (j + 0.5) / ring
+                small.append([m[i] + 0.15 * size * (math.cos(th) * u[i] + math.sin(th) * v[i]) for i in range(3)])
+                small_owner.append(k)
+        if not probes:
+            return [(b, m) for b, m, _, _ in cand]
+        now = classify_world(design, body_names, probes + small)
+        now, now_small = now[:len(probes)], now[len(probes):]
+        fin = classify_world(self.exact, self.bodies, probes)
+        keep = set(range(len(cand)))
+        stats = {}
+        for k, a, f in zip(owners, now, fin):
+            s = stats.setdefault(k, {'tot': 0, 'agree': 0, 'in': [], 'all': []})
+            s['tot'] += 1
+            s['agree'] += a == f
+        for idx, (k, a) in enumerate(zip(small_owner, now_small)):
+            s = stats.setdefault(k, {'tot': 0, 'agree': 0, 'in': [], 'all': []})
+            s['all'].append(small[idx])
+            if a == 'in':
+                s['in'].append(small[idx])
+        # the corner test along the bisector of the material wedge (or of the air wedge, for a
+        # concave edge, where a fillet adds material): air just before where this feature's
+        # surface would be, material just after it
+        checks = []
+        for k, s in stats.items():
+            tot, n_small = s['tot'], len(s['all'])
+            frac = len(s['in']) / n_small if n_small else 0.0
+            if s['agree'] < 0.8 * tot or abs(frac - 0.5) < 0.07 or not s['in'] or len(s['in']) == n_small:
+                keep.discard(k)
+                continue
+            m = cand[k][1]
+            convex = frac < 0.5
+            side = s['in'] if convex else [p for p in s['all'] if p not in s['in']]
+            b = [sum(p[i] - m[i] for p in side) for i in range(3)]
+            nb = math.sqrt(sum(x * x for x in b)) or 1.0
+            b = [x / nb for x in b]
+            alpha = 2 * math.pi * (frac if convex else 1 - frac)          # the wedge's angle
+            half = max(alpha / 2, 1e-3)
+            D = size * (1 / math.sin(half) - 1) if kind == 'fillet' else size * math.cos(half)
+            if D <= 1e-6:
+                continue
+            checks.append((k, convex, [m[i] + 0.6 * D * b[i] for i in range(3)], [m[i] + 1.6 * D * b[i] for i in range(3)]))
+        if checks:
+            cl = classify_world(self.exact, self.bodies, [p for c in checks for p in c[2:]])
+            for j, (k, convex, _, _) in enumerate(checks):
+                near, far = cl[2 * j], cl[2 * j + 1]
+                removed, kept = ('out', 'in') if convex else ('in', 'out')
+                if near != removed or far != kept:
+                    keep.discard(k)
+        return [(cand[k][0], cand[k][1]) for k in sorted(keep)]
 
 
 def same(a, b, vol_tol=2e-3, box_tol=0.05):
@@ -1424,7 +1594,8 @@ def translate(out_dir, dest, name=None, keep_dir=None, stl_hint=None, fallback='
                             finder = EdgeFinder(part.step, td)
                         state = os.path.join(td, 'state.sc')
                         ok, _ = run_script(param_cmds + sk_cmds + fx_cmds, state)
-                        changed = finder.changed_edges(state, bodies) if ok else []
+                        size = part._value(spec.get('radius') or spec.get('distance'))
+                        changed = finder.changed_edges(state, bodies, size=size, kind=st.lower()) if ok else []
                         if not changed:
                             why = 'could not find the edges it acted on'
                         else:
