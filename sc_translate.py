@@ -149,6 +149,8 @@ class Part:
         params = [n for n in self.by_type('Parameter') if n.get('name') and not n['name'].startswith('RDxVar')]
         info = {}
         # SolidCraft names: letters, digits, _ and a leading letter ("iFeature1:1:insertOD" -> "iFeature1_1_insertOD")
+        # keyed by the parameter's record: a file can hold two parameters of the same name (one
+        # left from a deleted feature), and features refer to their own record
         self.safe_name = {}
         for p in params:
             safe = re.sub(r'\W', '_', p['name'])
@@ -156,10 +158,10 @@ class Part:
                 safe = 'p_' + safe
             while safe in self.safe_name.values():
                 safe += '_'
-            self.safe_name[p['name']] = safe
+            self.safe_name[p['index']] = safe
         for p in params:
             v, kind, unit = parse_quantity(p.get('value'))
-            info[self.safe_name[p['name']]] = {'node': p, 'value': v, 'kind': kind, 'unit': unit}
+            info[self.safe_name[p['index']]] = {'node': p, 'value': v, 'kind': kind, 'unit': unit}
         values = {k: i['value'] for k, i in info.items() if i['value'] is not None}
         resolved, out, pending = {}, [], dict(info)
         # emit in dependency order; expressions that do not re-evaluate to the decoded value
@@ -216,7 +218,7 @@ class Part:
         p = self.node(r)
         if not p:
             return None
-        safe = getattr(self, 'safe_name', {}).get(p.get('name'))
+        safe = getattr(self, 'safe_name', {}).get(p.get('index'))
         if safe and safe in getattr(self, 'param_names', ()):
             return safe
         return sc_literal(p.get('value'))
@@ -232,6 +234,7 @@ class Part:
             hops += 1
         return None
 
+    MAX_CONSTRAINED_CURVES = 2000
     SKETCH_GEOMETRY = {'Point2D', 'Line2D', 'Circle2D', 'Ellipse2D', 'BSplineCurve2D', 'Spline2D', 'OffsetSpline2D'}
 
     def is_construction(self, e):
@@ -391,7 +394,16 @@ class Part:
                 geo[sid] = ('S',) + splines[sid]
         self.geo = geo
         skipped = 0
-        for e in ents:
+        n_curves = sum(1 for v in geo.values() if v[0] != 'P')
+        if n_curves > self.MAX_CONSTRAINED_CURVES:
+            # imported artwork (logos, DXF): solving thousands of constraints takes SolidCraft
+            # minutes; the geometry stays exactly as stored, without its constraints
+            self.notes.append(f'sketch {name}: {n_curves} curves - constraints and dimensions left out '
+                              f'(more than {self.MAX_CONSTRAINED_CURVES})')
+            ents_c = []
+        else:
+            ents_c = ents
+        for e in ents_c:
             cmd = self.constraint(e, sc_id)
             if cmd is None:
                 continue
@@ -674,7 +686,9 @@ class Part:
             loop = self.node(ref(lp))
             # loop flags: bit 8 = outer boundary, 16 = hole (24 = outer boundary that has holes)
             op = loop['props'].get('operation') if loop else None
-            if not isinstance(op, int) or not (op & 24):
+            # flag 0: a loop the profile leaves out (seen on an inner circle of an extrusion
+            # section whose area shows it is a hole): a hole as well
+            if not isinstance(op, int) or (op and not (op & 24)):
                 continue
             curves = []
             for er in loop['props'].get('edges') or []:
@@ -707,6 +721,10 @@ class Part:
                 exact.append(m[0])
             if len(exact) == len(outers) and sorted(frozenset(h) for p in exact for h in p.get('holes') or []) == hole_sets:
                 return [{'curves': c} for c in outers]
+        if scp:
+            picks = pick_sc_profiles(sk, outers, holes)
+            if picks:
+                return [{'point': q} for q in picks]
         groups = region_points(sk, outers, holes)
         if groups is not None:
             groups = merge_regions(groups, sk.get('sc_profiles'))
@@ -1186,6 +1204,106 @@ def region_points(sk, outers, holes, grid=140):
                     'centroid': (cx, cy), 'area': len(g) * step * step})
     out.sort(key=lambda r: -r['area'])
     return out
+
+
+def pick_sc_profiles(sk, outers, holes, grid=160):
+    """Inventor's profile (outer loops minus holes) as point picks on SolidCraft's own regions
+    (sketch.inspect): the whole sketch is split into grid regions by its drawn curves (groups
+    touching the border are outside every loop), each SolidCraft region is matched to the grid
+    region with the nearest centroid and a similar area, and is taken when that region's deepest
+    point lies in Inventor's profile. None when this cannot be worked out."""
+    scp = sk.get('sc_profiles')
+    geo = sk.get('geo') or {}
+    if not scp:
+        return None
+    loops = []
+    for ids in outers + holes:
+        segs = []
+        for cid in ids:
+            s = curve_segments(geo, cid)
+            if s is None:
+                return None
+            segs += s
+        loops.append(segs)
+    out_segs, hole_segs = loops[:len(outers)], loops[len(outers):]
+    cons = sk.get('construction') or set()
+    drawn = []
+    for cid, g in geo.items():
+        if g[0] in ('L', 'C', 'S') and cid not in cons:
+            s = curve_segments(geo, cid)
+            if s:
+                drawn += s
+    if not drawn:
+        return None
+    xs = [p[0] for seg in drawn for p in seg]
+    ys = [p[1] for seg in drawn for p in seg]
+    span = max(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
+    step = span / grid
+    x0, y0 = min(xs) - 2 * step, min(ys) - 2 * step
+    nx, ny = int((max(xs) - x0) / step) + 3, int((max(ys) - y0) / step) + 3
+    buckets = {}
+    for seg in drawn:
+        (ax, ay), (bx, by) = seg
+        for i in range(int((min(ax, bx) - x0) / step) - 1, int((max(ax, bx) - x0) / step) + 2):
+            for j in range(int((min(ay, by) - y0) / step) - 1, int((max(ay, by) - y0) / step) + 2):
+                buckets.setdefault((i, j), []).append(seg)
+    P = lambda i, j: (x0 + (i + 0.5) * step, y0 + (j + 0.5) * step)
+    parent = {(i, j): (i, j) for i in range(nx) for j in range(ny)}
+
+    def find(k):
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+    cut = set()
+    for i in range(nx):
+        for j in range(ny):
+            for di, dj in ((1, 0), (0, 1)):
+                nb = (i + di, j + dj)
+                if nb not in parent:
+                    continue
+                if any(_cross(P(i, j), P(*nb), *seg) for seg in buckets.get((i, j), ())):
+                    cut.add((i, j))
+                    cut.add(nb)
+                else:
+                    parent[find((i, j))] = find(nb)
+    groups = {}
+    for k in parent:
+        groups.setdefault(find(k), []).append(k)
+    border = lambda k: k[0] in (0, nx - 1) or k[1] in (0, ny - 1)
+    regions = []
+    for g in groups.values():
+        if any(border(k) for k in g):
+            continue                                     # outside every closed loop
+        gs = set(g)
+        edge = [k for k in g if k in cut or any((k[0] + a, k[1] + b) not in gs for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)))]
+        depth = {k: 0 for k in edge}
+        frontier = list(edge)
+        while frontier:
+            nxt = []
+            for (i, j) in frontier:
+                for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    k = (i + a, j + b)
+                    if k in gs and k not in depth:
+                        depth[k] = depth[(i, j)] + 1
+                        nxt.append(k)
+            frontier = nxt
+        best = max(g, key=lambda k: depth.get(k, 0))
+        regions.append({'point': P(*best), 'area': len(g) * step * step,
+                        'centroid': (sum(P(*k)[0] for k in g) / len(g), sum(P(*k)[1] for k in g) / len(g))})
+    if not regions:
+        return None
+    picks = []
+    for p in scp:
+        c, a = p.get('centroid_sketch'), p.get('area_mm2') or 0.0
+        if not c:
+            return None
+        r = min(regions, key=lambda r: math.dist(r['centroid'], c) / span + abs(r['area'] - a) / max(a, step * step))
+        q = r['point']
+        if any(_inside(s, q) for s in out_segs) and not any(_inside(s, q) for s in hole_segs):
+            if [round(x, 6) for x in q] not in picks:
+                picks.append([round(x, 6) for x in q])
+    return picks or None
 
 
 def merge_regions(groups, sc_profiles):
