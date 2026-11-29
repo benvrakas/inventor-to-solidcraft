@@ -936,6 +936,8 @@ def solidify(step, dest):
                        env=env, timeout=900, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return {'route': None, 'error': 'timeout'}
+    except OSError:
+        return {'route': None, 'error': 'FreeCAD not installed (needed only to sew a surfaces-only solid)'}
     try:
         with open(out_step + '.json') as f:
             r = json.load(f)
